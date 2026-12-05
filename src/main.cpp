@@ -7,6 +7,8 @@
 #include "limits.h"
 #include "animations.h"
 #include "main.h"
+#include "parseHelpers.h"
+#include "timeHelpers.h"
 #include "secrets.h"
 #include <RTC.h> // UNO R4 built-in RTC
 #include <r_rtc.h>
@@ -20,7 +22,8 @@ extern rtc_instance_ctrl_t rtc_ctrl;
 #define MAX_REQUEST_LINE 256
 #define MAX_STATE_LEN 16
 #define MAX_RSSI_LEN 8
-#define MAX_METHOD_LEN 8
+#define MAX_VDATA_LEN 16
+#define MAX_METHOD_LEN 16
 #define MAX_URI_LEN 128
 
 //--------------------------------------------------
@@ -41,18 +44,23 @@ const int DHCP_COMPLETE_DELAY_MS = 50;
 const int WIFI_CONNECT_ATTEMPTS = 200;
 const int WIFI_CONNECT_DELAY_MS = 50;
 
+//--------------------------------------------------
+// RTC and NTP related contstants
+const unsigned long RTC_SYNC_EVENT_QUIET_PERIOD_MS = 60000UL; // Wait 60 seconds after a status, alert, or timeout.
+const unsigned long SYNC_INTERVAL_MS = 61UL * 60UL * 1000UL; // 61-minute drift-test interval.
+const unsigned long RTC_SYNC_RETRY_INTERVAL_MS = 1UL * 60UL * 1000UL; // Deferred RTC sync retry interval.
+const uint32_t RTC_LOCO_FREQ_COMPARE_VALUE = 260U; // Calibrated from about 69.9 seconds/hour of RTC gain.
+
 const unsigned long NETWORK_CHECK_INTERVAL_MS = 10000UL;
 const unsigned long SERVER_FAILURE_WIFI_RESET_INTERVAL_MS = 60000UL;
 const unsigned long HEARTBEAT_TIMEOUT_MS      = 450000UL;   // 7.5 minutes
-const unsigned long RTC_SYNC_TIMEOUT_MARGIN_MS = 5UL * 60UL * 1000UL; // Keep sync out of the final 5 minutes before timeout.
-const unsigned long RTC_SYNC_MIN_HEARTBEAT_AGE_MS = 30000UL;
-const unsigned long RTC_SYNC_MAX_HEARTBEAT_AGE_MS = 90000UL;
-const unsigned long SYNC_INTERVAL_MS = 61UL * 60UL * 1000UL; // 61-minute drift-test interval.
-const unsigned long RTC_SYNC_RETRY_INTERVAL_MS = 5UL * 60UL * 1000UL; // One client status interval.
-const uint32_t RTC_LOCO_FREQ_COMPARE_VALUE = 260U; // Calibrated from about 69.9 seconds/hour of RTC gain.
+
+//--------------------------------------------------
+// Alert Tone/Chirp constants
+const float LOW_VIN_CHIRP_THRESHOLD = 10.5F;
 const unsigned long ALERT_TONE_MS = 60000UL;                // 60 sec
 const unsigned long TIMEOUT_TONE_DURATION_MS  = 60000UL;    // 60 sec
-const unsigned long CHIRP_MS = 5000UL;                 // 5 sec
+const unsigned long CHIRP_MS = 500UL;                  // 500 ms
 const unsigned int TONE_A3 = 220;
 const unsigned int TONE_A4 = 440;
 const unsigned int TONE_A5 = 880;
@@ -79,7 +87,7 @@ const int RESPONSE_CODE_404 = 404;
 //--------------------------------------------------
 
 ArduinoLEDMatrix g_matrix;
-WiFiUDP g_udp;
+WiFiUDP g_udp;  // UDP datagram socket
 WiFiServer g_server(80);
 
 CurrentState g_last_reported_trap_state = NONE;
@@ -92,28 +100,41 @@ bool g_server_failure_wifi_reset_attempted = false;
 bool g_rtc_sync_timeout_deferred_reported = false; // Also marks a deferred or failed sync awaiting retry.
 unsigned long g_last_server_failure_wifi_reset_ms = 0;
 
+unsigned long g_last_http_get_recieved_millis = 0;
 unsigned long g_last_update_millis = 0;
-unsigned long g_last_heartbeat_received_millis = 0;
 
 bool g_switch_is_open = false;
 bool g_alarm_is_active = false;
 bool g_timeout_is_active = false;
 
+//--------------------------------------------------
+// Alert tone and chirp globals
 bool g_alert_tone_is_active = false;
 bool g_tone_playing_first_segment = true;
+bool g_low_voltage_chirp_active = false;
 unsigned long g_tone_stop_time = 0;
 unsigned long g_tone_start_time = 0;
 unsigned long g_tone_duration = 0;
 unsigned int g_tone_frequency_01 = 0;
 unsigned int g_tone_frequency_02 = 0;
-
 unsigned long g_tone_segment_duration = 0;
 unsigned long g_tone_last_segment_change = 0;
 
+//--------------------------------------------------
+// Reported signal strength values
 long g_rssi_min = LONG_MAX;
 long g_rssi_max = LONG_MIN;
 long g_rssi_latest = 0;
 
+//--------------------------------------------------
+// Reported client voltages
+float g_vIn_min = 3.402823466e+38F;
+float g_vIn_max = -3.402823466e+38F;
+float g_vIn_latest = 0;
+float g_vRaw_latest = 0;
+bool g_vIn_has_sample = false;
+
+//--------------------------------------------------
 // RTC / NTP related
 RTCTime g_last_set_time = {0};
 RTCTime g_last_tripped_time = {0};
@@ -123,11 +144,49 @@ bool g_rtc_valid = false;
 bool g_rtc_loco_calibration_applied = false;
 unsigned long g_last_rtc_sync_attempt_ms = 0;
 
-// DST-check cache
-int g_DST_Mar_Year = -1;
-int g_DST_Nov_Year = -1;
-int g_DST_Mar_2ndSunday = 0;
-int g_DST_Nov_1stSunday = 0;
+
+#ifdef NEVER    
+void playAnimationNTimes(uint8_t n)
+{
+    for (int i = 0; i < n; ++i)
+    {
+        g_matrix.play(true);
+        while (!g_matrix.sequenceDone())
+        {
+            delay(10);
+        }
+        delay(500);
+    }
+}
+
+void playAnimations()
+{
+    g_matrix.loadSequence(Heartbeat_Batt_9_5);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(Heartbeat_Batt_10_0);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(Heartbeat_Batt_10_5);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(Heartbeat_Batt_11_0);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(Heartbeat_Batt_12_0);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(Heartbeat_Batt_12_5);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(NoHeartbeat_Batt_9_5);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(NoHeartbeat_Batt_10_0);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(NoHeartbeat_Batt_10_5);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(NoHeartbeat_Batt_11_0);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(NoHeartbeat_Batt_12_0);
+    playAnimationNTimes(2);
+    g_matrix.loadSequence(NoHeartbeat_Batt_12_5);
+    playAnimationNTimes(2);
+}
+#endif
 
 //--------------------------------------------------
 // SETUP
@@ -201,7 +260,6 @@ void setup()
     }
     g_last_rtc_sync_attempt_ms = millis();
     g_last_update_millis = millis();
-    g_last_heartbeat_received_millis = g_last_update_millis;
 }
 
 //--------------------------------------------------
@@ -362,6 +420,19 @@ void processRequestURI(WiFiClient &client, const char *uri)
         return;
     }
 
+    if (strncasecmp(uri, "/ping", 5) == 0)
+    {
+        //--------------------------------------------------
+        // PING
+        // The ping endpoint just sends back a simple response.
+        // The sendHttpResponse function is used to send the HTTP response to the client.
+        // The client.stop function is used to close the connection to the client after sending the response.
+        // The handleServerError function is used to handle any errors that occur while preparing the HTTP response.
+        // The resetHeartbeatTimer function WILL NOT reset the heartbeat timer after handling the report request.
+        //--------------------------------------------------
+        Serial.println("HTTP PING request received. Sending response: PONG");
+        sendHttpResponse(client, 200, REASON_PHRASE_200_OK, "PONG");
+    }
     if (strncasecmp(uri, "/report", 7) == 0)
     {
         //--------------------------------------------------
@@ -422,24 +493,26 @@ void processRequestURI(WiFiClient &client, const char *uri)
         {
             written = snprintf(response_buffer,
                                sizeof(response_buffer),
-                               "Current State: %s\r\nIP Address: %s\r\nSignal strength (RSSI): N.A.\r\nRemote IP Address: %s\r\nRemote (RSSI) current/min/max: %ld/%ld/%ld dBm\r\nLast SET: %s\r\nLast TRIPPED: %s\r\nLast HEARTBEAT: %s",
+                               "Current State: %s\r\nIP Address: %s\r\nSignal strength (RSSI): N.A.\r\nRemote IP Address: %s\r\nRemote (RSSI) current/min/max: %ld/%ld/%ld dBm\r\nLast SET: %s\r\nLast TRIPPED: %s\r\nLast HEARTBEAT: %s\r\nLast vIn: %.2f\r\n",
                                currentTrapStateToString(g_last_reported_trap_state),
                                local_IP_address,
                                client_IP_address,
                                g_rssi_latest, g_rssi_min, g_rssi_max,
-                               set_str, tripped_str, hb_str);
+                               set_str, tripped_str, hb_str,
+                               g_vIn_latest);
         }
         else
         {
             written = snprintf(response_buffer,
                                sizeof(response_buffer),
-                               "Current State: %s\r\nIP Address: %s\r\nSignal strength (RSSI): %ld dBm\r\nRemote IP Address: %s\r\nRemote (RSSI) current/min/max: %ld/%ld/%ld dBm\r\nLast SET: %s\r\nLast TRIPPED: %s\r\nLast HEARTBEAT: %s",
+                               "Current State: %s\r\nIP Address: %s\r\nSignal strength (RSSI): %ld dBm\r\nRemote IP Address: %s\r\nRemote (RSSI) current/min/max: %ld/%ld/%ld dBm\r\nLast SET: %s\r\nLast TRIPPED: %s\r\nLast HEARTBEAT: %s\r\nLast vIn: %.2f\r\n",
                                currentTrapStateToString(g_last_reported_trap_state),
                                local_IP_address,
                                WiFi.RSSI(),
                                client_IP_address,
                                g_rssi_latest, g_rssi_min, g_rssi_max,
-                               set_str, tripped_str, hb_str);
+                               set_str, tripped_str, hb_str,
+                               g_vIn_latest);
         }
 
         if (written < 0 || written >= sizeof(response_buffer))
@@ -455,6 +528,8 @@ void processRequestURI(WiFiClient &client, const char *uri)
     {
         char state[MAX_STATE_LEN];
         char rssi[MAX_RSSI_LEN];
+        char vraw[MAX_VDATA_LEN];
+        char vin[MAX_VDATA_LEN];
 
         if (!getResourceParameter(uri, "state=", state, sizeof(state)))
         {
@@ -471,6 +546,20 @@ void processRequestURI(WiFiClient &client, const char *uri)
             rssi[0] = '\0';
         }
 
+        if (!getResourceParameter(uri, "vraw=", vraw, sizeof(vraw)) &&
+            strstr(uri, "vraw=") != nullptr)
+        {
+            Serial.println("VRAW parameter too long.");
+            vraw[0] = '\0';
+        }
+
+        if (!getResourceParameter(uri, "vin=", vin, sizeof(vin)) &&
+            strstr(uri, "vin=") != nullptr)
+        {
+            Serial.println("VIN parameter too long.");
+            vin[0] = '\0';
+        }
+
         if (strlen(rssi) > 0)
         {
             long rssiValue;
@@ -482,6 +571,34 @@ void processRequestURI(WiFiClient &client, const char *uri)
             {
                 Serial.print("Invalid RSSI value: ");
                 Serial.println(rssi);
+            }
+        }
+
+        if (strlen(vraw) > 0)
+        {
+            float vRawValue;
+            if (parseFloat(vraw, &vRawValue))
+            {
+                g_vRaw_latest = vRawValue;
+            }
+            else
+            {
+                Serial.print("Invalid VRAW value: ");
+                Serial.println(vraw);
+            }
+        }
+
+        if (strlen(vin) > 0)
+        {
+            float vInValue;
+            if (parseFloat(vin, &vInValue))
+            {
+                updateVInStats(vInValue);
+            }
+            else
+            {
+                Serial.print("Invalid VIN value: ");
+                Serial.println(vin);
             }
         }
 
@@ -537,11 +654,6 @@ void processHttpRequests()
     {
         return;
     }
-
-    //--------------------------------------------------
-    // Configure socket timeout
-    //--------------------------------------------------
-
 
     //--------------------------------------------------
     // Read first request line
@@ -664,7 +776,8 @@ void processHttpRequests()
     //--------------------------------------------------
 
     processRequestURI(client, uri);
-
+    g_last_http_get_recieved_millis = millis();
+    
     if (client.connected())
     {
         client.flush();
@@ -688,6 +801,7 @@ void handleServerError(WiFiClient &client, const char *message)
 //--------------------------------------------------
 void sendHttpResponse(WiFiClient &client, int status_code, const char *reason_phrase, const char *message)
 {
+    RTCTime now;
     static char response_buffer[1024];
 
     int written = snprintf(response_buffer, sizeof(response_buffer), "HTTP/1.1 %d %s", status_code, reason_phrase);
@@ -698,6 +812,7 @@ void sendHttpResponse(WiFiClient &client, int status_code, const char *reason_ph
         return;
     }
 
+    RTC.getTime(now);
     size_t body_length = (message != nullptr) ? strlen(message) : 0;
 
     client.println(response_buffer);
@@ -705,6 +820,9 @@ void sendHttpResponse(WiFiClient &client, int status_code, const char *reason_ph
 
     client.print("Content-Length: ");
     client.println(body_length);
+
+    client.print("X-Server-Time: ");
+    client.println(now.getUnixTime());
 
     client.println("Connection: close");
     client.println();
@@ -886,7 +1004,6 @@ bool handleNetworkTransition(bool make_AP, bool start_http_server)
 void resetHeartbeatTimer()
 {
     g_last_update_millis = millis();
-    g_last_heartbeat_received_millis = g_last_update_millis;
     if (g_rtc_valid)
     {
         RTC.getTime(g_last_heartbeat_time);
@@ -953,6 +1070,36 @@ void startToneFor(uint8_t tone_pin, unsigned int frequency1, unsigned int freque
 //--------------------------------------------------
 void processAlertTone(uint8_t tone_pin)
 {
+    const bool voltage_below_threshold =
+        g_vIn_has_sample && g_vIn_latest < LOW_VIN_CHIRP_THRESHOLD;
+    const bool voltage_recovered =
+        g_vIn_has_sample && g_vIn_latest > LOW_VIN_CHIRP_THRESHOLD;
+
+    if (voltage_below_threshold || (g_low_voltage_chirp_active && !voltage_recovered))
+    {
+        if (!g_low_voltage_chirp_active ||
+            !g_alert_tone_is_active ||
+            g_tone_frequency_01 != TONE_A5 ||
+            g_tone_frequency_02 != 0 ||
+            g_tone_segment_duration != CHIRP_MS ||
+            g_tone_duration != 0)
+        {
+            startToneFor(tone_pin, TONE_A5, 0, CHIRP_MS, 0);
+        }
+        g_low_voltage_chirp_active = true;
+    }
+    else if (g_low_voltage_chirp_active && voltage_recovered)
+    {
+        g_low_voltage_chirp_active = false;
+        forceQuitTone(tone_pin);
+
+        if (g_last_reported_trap_state == TRIPPED ||
+            (g_last_reported_trap_state == TRIPPED_TIMEOUT && g_alarm_is_active))
+        {
+            startToneFor(tone_pin, TONE_A4, TONE_A5, 300, 0);
+        }
+    }
+
     if (!g_alert_tone_is_active)
     {
         // If additional audio types are added in the future, handle them here.
@@ -1032,6 +1179,29 @@ void forceQuitTone(uint8_t tone_pin)
     Serial.println("Speaker OFF");
 }
 
+void printStatusAlert(char *statusAlert, long rssi, float vIn, float vRaw)
+{
+    char response_buffer[128];
+
+    int written = snprintf(response_buffer,
+                           sizeof(response_buffer),
+                           "%s, Signal strength (RSSI): %ld dBm, vIn raw: %.2f, vIn: %.2f",
+                           statusAlert,
+                           rssi,
+                           vRaw,
+                           vIn);
+
+    if (written < 0 || written >= sizeof(response_buffer))
+    {
+        Serial.println(statusAlert);
+    }
+    else
+    {
+        Serial.println(response_buffer);
+    }
+}
+
+
 //--------------------------------------------------
 // ALERT PROCESSING
 //--------------------------------------------------
@@ -1041,7 +1211,7 @@ void forceQuitTone(uint8_t tone_pin)
 //--------------------------------------------------
 void handleAlertTripped()
 {
-    Serial.println("ALERT TRIPPED");
+    printStatusAlert("ALERT TRIPPED", g_rssi_latest, g_vIn_latest, g_vRaw_latest);
 
     if (g_rtc_valid && g_last_reported_trap_state != TRIPPED)
     {
@@ -1063,7 +1233,7 @@ void handleAlertTripped()
 //--------------------------------------------------
 void handleAlertSet()
 {
-    Serial.println("ALERT SET");
+    printStatusAlert("ALERT SET", g_rssi_latest, g_vIn_latest, g_vRaw_latest);
 
     if (g_rtc_valid && g_last_reported_trap_state != SET)
     {
@@ -1091,7 +1261,7 @@ void handleAlertSet()
 //--------------------------------------------------
 void handleStatusTripped()
 {
-    Serial.println("STATUS TRIPPED");
+    printStatusAlert("STATUS TRIPPED", g_rssi_latest, g_vIn_latest, g_vRaw_latest);
 
     if (g_rtc_valid && g_last_reported_trap_state != TRIPPED)
     {
@@ -1113,7 +1283,7 @@ void handleStatusTripped()
 //--------------------------------------------------
 void handleStatusSet()
 {
-    Serial.println("STATUS SET");
+    printStatusAlert("STATUS SET", g_rssi_latest, g_vIn_latest, g_vRaw_latest);
 
     if (g_rtc_valid && g_last_reported_trap_state != SET)
     {
@@ -1137,7 +1307,7 @@ void handleStatusSet()
 //--------------------------------------------------
 void handleTimeout()
 {
-    Serial.println("HEARTBEAT TIMEOUT");
+    printStatusAlert("HEARTBEAT TIMEOUT", g_rssi_latest, g_vIn_latest, g_vRaw_latest);
 
     switch (g_last_reported_trap_state)
     {
@@ -1202,7 +1372,7 @@ void displayMatrixText(ArduinoLEDMatrix &matrix, const char *text)
 //--------------------------------------------------
 void displayTripped()
 {
-    Serial.println("Display Tripped Status");
+    // Serial.println("Display Tripped Status");
     if (g_use_AP_mode)
     {
         g_matrix.loadSequence(LIVE_CAUGHT);
@@ -1221,15 +1391,38 @@ void displayTripped()
 //--------------------------------------------------
 void displaySet()
 {
-    Serial.println("Display Set Status");
-    if (g_use_AP_mode)
+    if (g_vIn_latest <= LOW_VIN_CHIRP_THRESHOLD)
     {
-        g_matrix.loadSequence(LIVE_HEARTBEAT);
+        g_matrix.loadSequence(Heartbeat_Batt_Low);
     }
-    else
-    {
-        g_matrix.loadSequence(DEBUG_HEARTBEAT);
-    }
+    else if (g_vIn_latest < 10.0)
+        {
+            g_matrix.loadSequence(Heartbeat_Batt_9_5);
+        }
+        else if (g_vIn_latest < 10.5)
+        {
+            g_matrix.loadSequence(Heartbeat_Batt_10_0);
+        }
+        else if (g_vIn_latest < 11.0)
+        {
+            g_matrix.loadSequence(Heartbeat_Batt_10_5);
+        }
+        else if (g_vIn_latest < 11.5)
+        {
+            g_matrix.loadSequence(Heartbeat_Batt_11_0);
+        }
+        else if (g_vIn_latest < 12.0)
+        {
+            g_matrix.loadSequence(Heartbeat_Batt_11_5);
+        }
+        else if (g_vIn_latest < 12.5)
+        {
+            g_matrix.loadSequence(Heartbeat_Batt_12_0);
+        }
+        else
+        {
+            g_matrix.loadSequence(Heartbeat_Batt_12_5);
+        }
     g_matrix.play(true);
 }
 
@@ -1240,7 +1433,7 @@ void displaySet()
 //--------------------------------------------------
 void displayAlertTripped()
 {
-    Serial.println("Display Tripped Alert");
+    // Serial.println("Display Tripped Alert");
     if (g_use_AP_mode)
     {
         g_matrix.loadSequence(LIVE_CAUGHT);
@@ -1259,14 +1452,37 @@ void displayAlertTripped()
 //--------------------------------------------------
 void displayTimeout()
 {
-    Serial.println("Display timeout");
-    if (g_use_AP_mode)
+    if (g_vIn_latest <= LOW_VIN_CHIRP_THRESHOLD)
     {
-        g_matrix.loadSequence(LIVE_NO_HEARTBEAT);
+        g_matrix.loadSequence(NoHeartbeat_Batt_Low);
+    }
+    else if (g_vIn_latest < 10.0)
+    {
+        g_matrix.loadSequence(NoHeartbeat_Batt_9_5);
+    }
+    else if (g_vIn_latest < 10.5)
+    {
+        g_matrix.loadSequence(NoHeartbeat_Batt_10_0);
+    }
+    else if (g_vIn_latest < 11.0)
+    {
+        g_matrix.loadSequence(NoHeartbeat_Batt_10_5);
+    }
+    else if (g_vIn_latest < 11.5)
+    {
+        g_matrix.loadSequence(NoHeartbeat_Batt_11_0);
+    }
+    else if (g_vIn_latest < 12.0)
+    {
+        g_matrix.loadSequence(NoHeartbeat_Batt_11_5);
+    }
+    else if (g_vIn_latest < 12.5)
+    {
+        g_matrix.loadSequence(NoHeartbeat_Batt_12_0);
     }
     else
     {
-        g_matrix.loadSequence(DEBUG_NO_HEARTBEAT);
+        g_matrix.loadSequence(NoHeartbeat_Batt_12_5);
     }
     g_matrix.play(true);
 }
@@ -1344,6 +1560,11 @@ void dumpWifiStatus(wl_status_t status)
     Serial.println(")");
 }
 
+//--------------------------------------------------
+// UPDATE RSSI STATS
+// The updateRssiStats function updates the RSSI (Received Signal Strength Indicator) statistics based on the provided RSSI value.
+// It updates the latest RSSI value, as well as the minimum and maximum RSSI values observed so far.
+//--------------------------------------------------
 void updateRssiStats(long rssi)
 {
     g_rssi_latest = rssi;
@@ -1361,130 +1582,27 @@ void updateRssiStats(long rssi)
     }
 }
 
-//-------------------------------------------------------------
-// The parseLong function attempts to convert a string to a long integer, storing the result in the provided pointer.
-// It returns true if the conversion is successful and valid, and false if the input string is empty, contains invalid
-// characters, or results in an overflow or underflow.
-//-------------------------------------------------------------
-bool parseLong(const char *str, long *result)
-{
-    char *endptr;
-
-    // Check for empty string
-    if (!str || *str == '\0')
-    {
-        return false;
-    }
-
-    errno = 0;
-    *result = strtol(str, &endptr, 10);
-
-    // Check for conversion errors
-    if (errno == ERANGE)
-    {
-        return false; // Overflow or underflow
-    }
-
-    // Check if any conversion occurred
-    if (endptr == str)
-    {
-        return false; // No digits found
-    }
-
-    // Check for trailing garbage (only allow whitespace/null after number)
-    // Note: *endptr == '\0' ensures no trailing letters/digits
-    if (*endptr != '\0')
-    {
-        return false; // Trailing garbage found
-    }
-
-    return true;
-}
-
-// Returns true if the given UTC epoch is inside US Central Daylight Time
-bool isChicagoDST(unsigned long utc_epoch)
-{
-    static const int8_t dst_month[13] = {
-        /*N.A.*/ -1, /*Jan*/ -1, /*Feb*/ -1, /*Mar*/ 0,
-        /*Apr*/ 1, /*May*/ 1, /*Jun*/ 1, /*Jul*/ 1, /*Aug*/ 1,
-        /*Sep*/ 1, /*Oct*/ 1, /*Nov*/ 0, /*Dec*/ -1};
-
-    time_t raw = utc_epoch;
-    struct tm *utc = gmtime(&raw);
-    if (!utc)
-        return false;
-
-    int year = utc->tm_year + 1900;
-    int month = utc->tm_mon + 1; // 1-12
-
-    int8_t month_type = dst_month[month];
-    if (month_type == -1)
-        return false;
-    if (month_type == 1)
-        return true;
-
-    // Transition months only
-    int day = utc->tm_mday;
-    int hour = utc->tm_hour;
-
-    if (month == 3)
-    {
-        if (g_DST_Mar_Year != year)
-        {
-            struct tm mar1 = {0};
-            mar1.tm_year = year - 1900;
-            mar1.tm_mon = 2; // March
-            mar1.tm_mday = 1;
-            mktime(&mar1);
-
-            g_DST_Mar_2ndSunday = (mar1.tm_wday == 0) ? 8 : 14 - mar1.tm_wday;
-            g_DST_Mar_Year = year;
-        }
-
-        if (day > g_DST_Mar_2ndSunday)
-            return true;
-        if (day == g_DST_Mar_2ndSunday && hour >= 8)
-            return true; // 02:00 CST = 08:00 UTC
-        return false;
-    }
-
-    if (month == 11)
-    {
-        if (g_DST_Nov_Year != year)
-        {
-            struct tm nov1 = {0};
-            nov1.tm_year = year - 1900;
-            nov1.tm_mon = 10; // November
-            nov1.tm_mday = 1;
-            mktime(&nov1);
-
-            g_DST_Nov_1stSunday = (nov1.tm_wday == 0) ? 1 : 7 - nov1.tm_wday;
-            g_DST_Nov_Year = year;
-        }
-
-        if (day < g_DST_Nov_1stSunday)
-            return true;
-        if (day == g_DST_Nov_1stSunday && hour < 7)
-            return true; // 02:00 CDT = 07:00 UTC
-        return false;
-    }
-
-    return false; // unreachable
-}
-
-// Returns the correct Chicago offset in seconds (negative)
-long getChicagoOffsetSeconds(unsigned long utc_epoch)
-{
-    return isChicagoDST(utc_epoch) ? -5L * 3600 : -6L * 3600;
-}
-
 //--------------------------------------------------
-// RTC / NTP SUPPORT
+// UPDATE VIn STATS
+// The updateVInStats function updates the VIn (raw voltage) statistics based on the provided VIn value.
+// It updates the latest VIn value, as well as the minimum and maximum VIn values observed so far.
 //--------------------------------------------------
-
-long makeDateStamp(const RTCTime &t)
+void updateVInStats(float vIn)
 {
-    return (long)t.getYear() * 10000L + (long)Month2int(t.getMonth()) * 100L + (long)t.getDayOfMonth();
+    g_vIn_latest = vIn;
+    g_vIn_has_sample = true;
+
+    if (vIn < g_vIn_min)
+    {
+        g_vIn_min = vIn;
+    }
+    else
+    {
+        if (vIn > g_vIn_max)
+        {
+            g_vIn_max = vIn;
+        }
+    }
 }
 
 // Simple NTP client using existing g_udp. Returns true on success.
@@ -1632,18 +1750,17 @@ bool syncRtcFromNtp()
     return false;
 }
 
-static bool rtcSyncHasHeartbeatTimeoutMargin()
+//--------------------------------------------------
+// RTC SYNC EVENT QUIET PERIOD CHECK
+// Defer synchronization until 60 seconds have passed since the most recent status, alert, or timeout.
+//--------------------------------------------------
+static bool rtcSyncHasEventQuietPeriod()
 {
-    const unsigned long elapsed_since_update_ms = millis() - g_last_update_millis;
-    const unsigned long time_until_timeout_ms =
-        elapsed_since_update_ms < HEARTBEAT_TIMEOUT_MS
-            ? HEARTBEAT_TIMEOUT_MS - elapsed_since_update_ms
-            : 0UL;
-    if (time_until_timeout_ms < RTC_SYNC_TIMEOUT_MARGIN_MS)
+    if (millis() - g_last_http_get_recieved_millis < RTC_SYNC_EVENT_QUIET_PERIOD_MS)
     {
         if (!g_rtc_sync_timeout_deferred_reported)
         {
-            Serial.println("RTC refresh deferred: less than 5 minutes remain before heartbeat timeout.");
+            Serial.println("RTC refresh deferred: waiting 60 seconds after the latest status, alert, or timeout.");
             g_rtc_sync_timeout_deferred_reported = true;
         }
         return false;
@@ -1652,28 +1769,24 @@ static bool rtcSyncHasHeartbeatTimeoutMargin()
     return true;
 }
 
-// Called from loop(). Performs a periodic refresh during a quiet window after a heartbeat.
+//--------------------------------------------------
+// Called from loop(). Performs a periodic refresh after the latest status, alert, or timeout event.
+// The processRtcMaintenance function checks if it's time to perform an RTC synchronization based on the defined intervals and conditions.
+// It handles network transitions, attempts to synchronize the RTC from NTP, and manages the state of the synchronization process, including reporting success or failure.
+//--------------------------------------------------
 void processRtcMaintenance()
 {
-    const unsigned long since_last_attempt_ms = millis() - g_last_rtc_sync_attempt_ms;
-    const bool regular_sync_due = since_last_attempt_ms >= SYNC_INTERVAL_MS;
+    const unsigned long since_last_attempt_ms = millis() - g_last_rtc_sync_attempt_ms;  // the time since the last sync (or sync attempt)
+    const bool regular_sync_due = since_last_attempt_ms >= SYNC_INTERVAL_MS;            // The next sync is due based on the elapsed time of last sync (or attempt)
     const bool retry_due = g_rtc_sync_timeout_deferred_reported &&
                            since_last_attempt_ms >= RTC_SYNC_RETRY_INTERVAL_MS;
     if (!regular_sync_due && !retry_due)
         return;
 
-    if (!rtcSyncHasHeartbeatTimeoutMargin())
+    if (!rtcSyncHasEventQuietPeriod())
         return;
 
-    const unsigned long heartbeat_age_ms = millis() - g_last_heartbeat_received_millis;
-    if (g_use_AP_mode &&
-        (heartbeat_age_ms < RTC_SYNC_MIN_HEARTBEAT_AGE_MS ||
-         heartbeat_age_ms > RTC_SYNC_MAX_HEARTBEAT_AGE_MS))
-    {
-        return;
-    }
-
-    Serial.println("Periodic RTC refresh (interval reached during heartbeat quiet window)");
+    Serial.println("Periodic RTC refresh (60 seconds after the latest status, alert, or timeout)");
 
     bool was_AP = g_use_AP_mode;
 
@@ -1688,7 +1801,7 @@ void processRtcMaintenance()
         g_rtc_sync_timeout_deferred_reported = true;
         Serial.println("RTC refresh skipped: failed to connect to STA; retry queued.");
     }
-    else if (rtcSyncHasHeartbeatTimeoutMargin())
+    else if (rtcSyncHasEventQuietPeriod())
     {
         g_rtc_sync_timeout_deferred_reported = false;
         if (syncRtcFromNtp())
