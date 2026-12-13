@@ -14,6 +14,7 @@ typedef enum TrapState
     SET_TIMEOUT,
 } CurrentState;
 
+void processDisplay();
 void processNetworkHealth();
 bool getResourceParameter(const char *uri, char *key, char *value, size_t valueSize);
 void processRequestURI(WiFiClient &client, const char *uri);

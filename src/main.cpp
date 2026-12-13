@@ -2,6 +2,9 @@
 #include <WiFiS3.h>
 #include <WiFiUdp.h>
 #include <ArduinoGraphics.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>     // Core graphics library
+#include <Adafruit_SSD1306.h> // OLED driver
 // #include <ArduinoMDNS.h>
 #include "Arduino_LED_Matrix.h" // Include the LED_Matrix library
 #include "limits.h"
@@ -9,6 +12,7 @@
 #include "main.h"
 #include "parseHelpers.h"
 #include "timeHelpers.h"
+#include "displayHelpers.h"
 #include "secrets.h"
 #include <RTC.h> // UNO R4 built-in RTC
 #include <r_rtc.h>
@@ -25,6 +29,20 @@ extern rtc_instance_ctrl_t rtc_ctrl;
 #define MAX_VDATA_LEN 16
 #define MAX_METHOD_LEN 16
 #define MAX_URI_LEN 128
+
+//--------------------------------------------------
+// SSD1306 Configuration
+#define SCREEN_WIDTH 128 // OLED display width, in pixels
+#define SCREEN_HEIGHT 64 // OLED display height, in pixels
+
+// Declaration for an SSD1306 display connected to I2C (SDA, SCL pins)
+// The pins for I2C are defined by the Wire-library.
+// On an arduino UNO:       A4(SDA), A5(SCL)
+// On an arduino MEGA 2560: 20(SDA), 21(SCL)
+// On an arduino LEONARDO:   2(SDA),  3(SCL), ...
+#define OLED_RESET -1       // Reset pin # (or -1 if sharing Arduino reset pin)
+#define SCREEN_ADDRESS 0x3C ///< See datasheet for Address; 0x3D for 128x64, 0x3C for 128x32
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 //--------------------------------------------------
 // SEE secrets.h for your network credentials...
@@ -46,18 +64,18 @@ const int WIFI_CONNECT_DELAY_MS = 50;
 
 //--------------------------------------------------
 // RTC and NTP related contstants
-const unsigned long RTC_SYNC_EVENT_QUIET_PERIOD_MS = 60000UL; // Wait 60 seconds after a status, alert, or timeout.
-const unsigned long SYNC_INTERVAL_MS = 61UL * 60UL * 1000UL; // 61-minute drift-test interval.
+const unsigned long RTC_SYNC_EVENT_QUIET_PERIOD_MS = 2UL * 60UL * 1000UL; // Wait 2 minutes (120 seconds) after a status, alert, or timeout.
+const unsigned long SYNC_INTERVAL_MS = 123UL * 60UL * 1000UL; // 123-minute RTC refesh/drift-test interval.
 const unsigned long RTC_SYNC_RETRY_INTERVAL_MS = 1UL * 60UL * 1000UL; // Deferred RTC sync retry interval.
 const uint32_t RTC_LOCO_FREQ_COMPARE_VALUE = 260U; // Calibrated from about 69.9 seconds/hour of RTC gain.
 
+const unsigned long DISPLAY_UPDATE_INTERVAL_MS = 10UL * 1000UL;
 const unsigned long NETWORK_CHECK_INTERVAL_MS = 10000UL;
 const unsigned long SERVER_FAILURE_WIFI_RESET_INTERVAL_MS = 60000UL;
-const unsigned long HEARTBEAT_TIMEOUT_MS      = 450000UL;   // 7.5 minutes
+const unsigned long HEARTBEAT_TIMEOUT_MS = 15UL * 60UL * 1000UL; // 15 minutes
 
 //--------------------------------------------------
 // Alert Tone/Chirp constants
-const float LOW_VIN_CHIRP_THRESHOLD = 10.5F;
 const unsigned long ALERT_TONE_MS = 60000UL;                // 60 sec
 const unsigned long TIMEOUT_TONE_DURATION_MS  = 60000UL;    // 60 sec
 const unsigned long CHIRP_MS = 500UL;                  // 500 ms
@@ -82,6 +100,12 @@ const int RESPONSE_CODE_414 = 414;
 const int RESPONSE_CODE_500 = 500;
 const int RESPONSE_CODE_404 = 404;
 
+const float FULL_VOLTAGE = 12.5F;
+const float CUTOFF_VOLTAGE = 10.5F;
+
+#define CONSTR_MIN_MAX(v, min, max) ((v) < (min) ? (min) : ((v) > (max) ? (max) : (v)))
+#define VOLTAGE_PCT(v, maxV, minV) (CONSTR_MIN_MAX((int)(round((v - minV) * 100.0F / (maxV - minV))), 0, 100))
+
 //--------------------------------------------------
 // GLOBALS
 //--------------------------------------------------
@@ -93,6 +117,7 @@ WiFiServer g_server(80);
 CurrentState g_last_reported_trap_state = NONE;
 unsigned long g_last_network_check_time = 0;
 
+IPAddress g_local_ip_addr = IPAddress(0, 0, 0, 0);
 bool g_use_AP_mode = false;
 bool g_is_network_initialized = false;
 bool g_ap_status_unavailable_reported = false;
@@ -100,8 +125,10 @@ bool g_server_failure_wifi_reset_attempted = false;
 bool g_rtc_sync_timeout_deferred_reported = false; // Also marks a deferred or failed sync awaiting retry.
 unsigned long g_last_server_failure_wifi_reset_ms = 0;
 
+unsigned long g_last_display_time = 0;
+
 unsigned long g_last_http_get_recieved_millis = 0;
-unsigned long g_last_update_millis = 0;
+unsigned long g_last_statusUpdate_millis = 0;
 
 bool g_switch_is_open = false;
 bool g_alarm_is_active = false;
@@ -143,7 +170,6 @@ long g_last_rtc_sync_date = -1; // stored as YYYYMMDD, day of year of last succe
 bool g_rtc_valid = false;
 bool g_rtc_loco_calibration_applied = false;
 unsigned long g_last_rtc_sync_attempt_ms = 0;
-
 
 #ifdef NEVER    
 void playAnimationNTimes(uint8_t n)
@@ -206,6 +232,19 @@ void setup()
     }
     digitalWrite(LED_BUILTIN, LOW);
 
+    // Initialize I2C (Wire) and the OLED
+    // SSD1306_SWITCHCAPVCC = generate display voltage from 3.3V internally
+    if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS))
+    {
+        Serial.println(F("SSD1306 allocation failed"));
+        for (;;)
+            ; // Don't proceed, loop forever
+    }
+
+    // Show initial display buffer contents on the screen --
+    // the library initializes this with an Adafruit splash screen.
+    display.display();
+
     // Set pin WIFI_MODE_TEST_PIN as output and Enable INPUT_PULLUP on pin WIFI_MODE_PIN.
     // Drop WIFI_MODE_TEST_PIN low and check WIFI_MODE_TEST_PIN to see if they're jumpered.
     pinMode(WIFI_MODE_TEST_PIN, OUTPUT);
@@ -259,7 +298,10 @@ void setup()
         g_is_network_initialized = handleNetworkTransition(g_use_AP_mode);
     }
     g_last_rtc_sync_attempt_ms = millis();
-    g_last_update_millis = millis();
+    g_last_statusUpdate_millis = millis();
+
+    // Clear the screen (optional – already cleared by begin)
+    display.clearDisplay();
 }
 
 //--------------------------------------------------
@@ -274,6 +316,69 @@ void loop()
     processTimeout();
     processAlertTone(SPEAKER_PIN);
     processRtcMaintenance(); // periodic RTC refresh, aligned to a recent heartbeat
+    processDisplay();
+}
+
+/// @brief Update the OLED display with the latest system status, including battery, RSSI, client state, and IP address.
+/// @param display The OLED display object to draw on.
+/// @note This function handles dimming, clearing the display, and drawing battery, RSSI, client status, and IP address.
+void processDisplay()
+{
+    static int startRow = 0;
+    static const char *states[] = {"SET", "TRIPPED", "TIMEOUT"};
+    static bool setDim = false;
+
+    if (millis() - g_last_display_time < DISPLAY_UPDATE_INTERVAL_MS)
+    {
+        return;
+    }
+    g_last_display_time = millis();
+
+    setDim = !setDim;
+    display.dim(setDim);
+    if (setDim)
+    {
+        return; // exit early after setting dim mode
+    }
+
+    // Clear the screen
+    display.clearDisplay();
+
+    drawBatteryIcon(display, startRow * 16, g_vIn_latest, VOLTAGE_PCT(g_vIn_latest, FULL_VOLTAGE, CUTOFF_VOLTAGE));
+
+    drawRSSI(display, (startRow + 1) % 4 * 16, g_rssi_latest);
+
+    char clientState[16]; // buffer to hold client state text
+    RTCTime statusTime;
+
+    switch (g_last_reported_trap_state)
+    {
+    case TRIPPED:
+    case TRIPPED_TIMEOUT:
+        statusTime = g_last_tripped_time;
+        strncpy(clientState, "TRIPPED", sizeof(clientState) - 1);
+        break;
+    case SET:
+        statusTime = g_last_set_time;
+        strncpy(clientState, "SET    ", sizeof(clientState) - 1);
+        break;
+    case TIMEOUT:
+    case SET_TIMEOUT:
+        statusTime = g_last_heartbeat_time;
+        strncpy(clientState, "TIMEOUT", sizeof(clientState) - 1);
+        break;
+    case NONE:
+    default:
+        RTC.getTime(statusTime);
+        strncpy(clientState, "N.A.   ", sizeof(clientState) - 1);
+        break;
+    }
+    drawClientStatus(display, (startRow + 2) % 4 * 16, clientState, statusTime);
+
+    drawIPAddress(display, (startRow + 3) % 4 * 16, g_local_ip_addr);
+    display.display(); // push buffer to OLED
+
+    startRow = ++startRow % 4;
 }
 
 //--------------------------------------------------
@@ -391,16 +496,14 @@ bool getResourceParameter(const char *uri, char *key, char *value, size_t value_
     return true;
 }
 
-//--------------------------------------------------
-// REQUEST PROCESSING
-// The processRequestURI function is responsible for handling the incoming HTTP requests and routing them to the appropriate handler functions based on the URI and state parameter.
-// The getResourceParameter function is used to extract the state parameter from the URI string. It returns true if the state parameter is found and false otherwise.
-// The MAX_STATE_LEN constant defines the maximum length of the state parameter that can be extracted from the URI.
-// The processRequestURI function should be called for each incoming HTTP request to ensure proper routing and handling of the request.
-// The getResourceParameter function should be used within processRequestURI to extract the state parameter from the URI before routing the request to the appropriate handler.
-// The HTTP server should be configured to call processRequestURI for each incoming request to ensure proper handling and routing.
-//--------------------------------------------------
-
+///--------------------------------------------------
+///@brief The processRequestURI function is responsible for handling the incoming HTTP requests and routing them to the appropriate handler functions based on the URI and state parameter.
+/// The getResourceParameter function is used to extract the state parameter from the URI string. It returns true if the state parameter is found and false otherwise.
+/// The MAX_STATE_LEN constant defines the maximum length of the state parameter that can be extracted from the URI.
+/// The processRequestURI function should be called for each incoming HTTP request to ensure proper routing and handling of the request.
+/// The getResourceParameter function should be used within processRequestURI to extract the state parameter from the URI before routing the request to the appropriate handler.
+/// The HTTP server should be configured to call processRequestURI for each incoming request to ensure proper handling and routing.
+///--------------------------------------------------
 void processRequestURI(WiFiClient &client, const char *uri)
 {
     static char response_buffer[1024];
@@ -433,7 +536,7 @@ void processRequestURI(WiFiClient &client, const char *uri)
         Serial.println("HTTP PING request received. Sending response: PONG");
         sendHttpResponse(client, 200, REASON_PHRASE_200_OK, "PONG");
     }
-    if (strncasecmp(uri, "/report", 7) == 0)
+    else if (strncasecmp(uri, "/report", 7) == 0)
     {
         //--------------------------------------------------
         // REPORT
@@ -451,13 +554,14 @@ void processRequestURI(WiFiClient &client, const char *uri)
         char set_str[32] = "never";
         char tripped_str[32] = "never";
         char hb_str[32] = "never";
-        IPAddress local_ip = WiFi.localIP();
         char local_IP_address[16];
+
+        g_local_ip_addr = WiFi.localIP();
         ip_written = snprintf(local_IP_address, sizeof(local_IP_address), "%u.%u.%u.%u",
-                              (unsigned int)local_ip[0],
-                              (unsigned int)local_ip[1],
-                              (unsigned int)local_ip[2],
-                              (unsigned int)local_ip[3]);
+                              (unsigned int)g_local_ip_addr[0],
+                              (unsigned int)g_local_ip_addr[1],
+                              (unsigned int)g_local_ip_addr[2],
+                              (unsigned int)g_local_ip_addr[3]);
         if (ip_written < 0 || ip_written >= (int)sizeof(local_IP_address))
         {
             handleServerError(client, "Unable to format local IP address.");
@@ -818,11 +922,11 @@ void sendHttpResponse(WiFiClient &client, int status_code, const char *reason_ph
     client.println(response_buffer);
     client.println("Content-Type: text/plain");
 
-    client.print("Content-Length: ");
-    client.println(body_length);
-
     client.print("X-Server-Time: ");
     client.println(now.getUnixTime());
+
+    client.print("Content-Length: ");
+    client.println(body_length);
 
     client.println("Connection: close");
     client.println();
@@ -894,15 +998,15 @@ bool handleNetworkTransition(bool make_AP, bool start_http_server)
 
         if (status == WL_AP_LISTENING || status == WL_AP_CONNECTED)
         {
-            IPAddress ip = WiFi.localIP();
+            g_local_ip_addr = WiFi.localIP();
             Serial.print("IP: ");
-            Serial.println(ip);
+            Serial.println(g_local_ip_addr);
             g_server.begin();
             if (g_server)
             {
                 g_server_failure_wifi_reset_attempted = false;
                 Serial.print("AP established. IP address: ");
-                Serial.println(ip);
+                Serial.println(g_local_ip_addr);
                 is_initialized = true;
             }
             else
@@ -940,14 +1044,14 @@ bool handleNetworkTransition(bool make_AP, bool start_http_server)
             if (WiFi.status() == WL_CONNECTED)
             {
                 // With a static IP we should already have a valid address
-                IPAddress ip = WiFi.localIP();
-                bool haveValidIP = (ip != IPAddress(0, 0, 0, 0));
+                g_local_ip_addr = WiFi.localIP();
+                bool haveValidIP = (g_local_ip_addr != IPAddress(0, 0, 0, 0));
 
                 if (haveValidIP)
                 {
                     Serial.println("Connected successfully!");
                     Serial.print("IP Address: ");
-                    Serial.println(ip);
+                    Serial.println(g_local_ip_addr);
                     Serial.print("signal strength (RSSI): ");
                     Serial.print(WiFi.RSSI());
                     Serial.println(" dBm");
@@ -1003,7 +1107,7 @@ bool handleNetworkTransition(bool make_AP, bool start_http_server)
 //--------------------------------------------------
 void resetHeartbeatTimer()
 {
-    g_last_update_millis = millis();
+    g_last_statusUpdate_millis = millis();
     if (g_rtc_valid)
     {
         RTC.getTime(g_last_heartbeat_time);
@@ -1024,10 +1128,10 @@ void resetHeartbeatTimer()
 void processTimeout()
 {
     // Check if the heartbeat timeout has been reached, even if we are already in a timeout state.
-    if (millis() - g_last_update_millis >= HEARTBEAT_TIMEOUT_MS)
+    if (millis() - g_last_statusUpdate_millis >= HEARTBEAT_TIMEOUT_MS)
     {
         g_timeout_is_active = true;
-        g_last_update_millis = millis();
+        g_last_statusUpdate_millis = millis();
         handleTimeout();
     }
 }
@@ -1071,9 +1175,9 @@ void startToneFor(uint8_t tone_pin, unsigned int frequency1, unsigned int freque
 void processAlertTone(uint8_t tone_pin)
 {
     const bool voltage_below_threshold =
-        g_vIn_has_sample && g_vIn_latest < LOW_VIN_CHIRP_THRESHOLD;
+        g_vIn_has_sample && g_vIn_latest < CUTOFF_VOLTAGE;
     const bool voltage_recovered =
-        g_vIn_has_sample && g_vIn_latest > LOW_VIN_CHIRP_THRESHOLD;
+        g_vIn_has_sample && g_vIn_latest > CUTOFF_VOLTAGE;
 
     if (voltage_below_threshold || (g_low_voltage_chirp_active && !voltage_recovered))
     {
@@ -1391,7 +1495,7 @@ void displayTripped()
 //--------------------------------------------------
 void displaySet()
 {
-    if (g_vIn_latest <= LOW_VIN_CHIRP_THRESHOLD)
+    if (g_vIn_latest <= CUTOFF_VOLTAGE)
     {
         g_matrix.loadSequence(Heartbeat_Batt_Low);
     }
@@ -1452,7 +1556,7 @@ void displayAlertTripped()
 //--------------------------------------------------
 void displayTimeout()
 {
-    if (g_vIn_latest <= LOW_VIN_CHIRP_THRESHOLD)
+    if (g_vIn_latest <= CUTOFF_VOLTAGE)
     {
         g_matrix.loadSequence(NoHeartbeat_Batt_Low);
     }
